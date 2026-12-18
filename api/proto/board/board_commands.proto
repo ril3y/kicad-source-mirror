@@ -755,6 +755,11 @@ message GetRoutingClearanceMap
   // Treat tracks and vias of other nets as absent, leaving pads, holes, keepouts
   // and the board edge
   bool ignore_tracks = 7;
+
+  // The part of the board to map.  The grid starts at its position, so a small area
+  // with a fine cell tests exact points (a pad's centre, for example).  If
+  // unspecified, the bounding box of the board outline.
+  optional kiapi.common.types.Box2 area = 8;
 }
 
 // Since: 11.0

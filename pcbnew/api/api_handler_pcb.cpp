@@ -4041,10 +4041,23 @@ HANDLER_RESULT<RoutingClearanceMapResponse> API_HANDLER_PCB::handleGetRoutingCle
     if( cell < 10000 )
         return badRequest( "cell must be at least 0.01 mm" );
 
-    BOX2I area = board()->GetBoardEdgesBoundingBox();
+    BOX2I area;
 
-    if( area.GetWidth() <= 0 || area.GetHeight() <= 0 )
-        return badRequest( "the board has no outline" );
+    if( request.has_area() )
+    {
+        area = BOX2I( UnpackVector2( request.area().position() ),
+                      UnpackVector2( request.area().size() ) );
+
+        if( area.GetWidth() <= 0 || area.GetHeight() <= 0 )
+            return badRequest( "the area must have a width and a height above zero" );
+    }
+    else
+    {
+        area = board()->GetBoardEdgesBoundingBox();
+
+        if( area.GetWidth() <= 0 || area.GetHeight() <= 0 )
+            return badRequest( "the board has no outline" );
+    }
 
     const int columns = static_cast<int>( area.GetWidth() / cell ) + 1;
     const int rows = static_cast<int>( area.GetHeight() / cell ) + 1;
