@@ -746,7 +746,11 @@ message GetRoutingClearanceMap
   // Grid pitch
   kiapi.common.types.Distance cell = 4;
 
-  // If unspecified, will use the width the board's rules give the net
+  // If unspecified, will use the width the board's rules give the net: its net
+  // class width (or the width selected in the editor, when the board is set to use
+  // that), resolved once, at the centre of the mapped area on the first layer named.
+  // The via size is resolved the same way.  Rules that differ from place to place
+  // or layer to layer are not followed across the map.
   optional kiapi.common.types.Distance track_width = 5;
 
   // Also report where a through via of the net's size may be placed

@@ -4162,6 +4162,7 @@ HANDLER_RESULT<RoutingClearanceMapResponse> API_HANDLER_PCB::handleGetRoutingCle
     if( bds.UseNetClassVia() )
     {
         PNS::VIA dummyVia;
+        dummyVia.SetPos( centre );
         dummyVia.SetNet( net );
 
         if( resolver->QueryConstraint( PNS::CONSTRAINT_TYPE::CT_VIA_DIAMETER, &dummyVia, nullptr,
