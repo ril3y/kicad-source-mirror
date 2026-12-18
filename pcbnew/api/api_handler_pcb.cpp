@@ -18,6 +18,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <limits>
 #include <magic_enum.hpp>
 #include <memory>
 #include <pgm_base.h>
@@ -4036,34 +4037,89 @@ HANDLER_RESULT<RoutingClearanceMapResponse> API_HANDLER_PCB::handleGetRoutingCle
     if( !net || net->GetNetCode() <= 0 )
         return badRequest( fmt::format( "net '{}' not found", request.net_name() ) );
 
-    const int cell = static_cast<int>( request.cell().value_nm() );
+    // Everything is checked as the 64-bit values of the request before any of it is
+    // narrowed: a BOX2I would silently turn a negative size into a moved origin.
+    constexpr int64_t coordLimit = std::numeric_limits<int>::max() / 2;
+    constexpr int64_t sizeLimit = 100000000; // 100 mm, for a cell or a track width
 
-    if( cell < 10000 )
-        return badRequest( "cell must be at least 0.01 mm" );
+    const int64_t cell = request.cell().value_nm();
 
-    BOX2I area;
+    if( cell < 10000 || cell > sizeLimit )
+        return badRequest( "cell must be between 0.01 mm and 100 mm" );
+
+    const int64_t requestedWidth = request.has_track_width() ? request.track_width().value_nm() : 0;
+
+    if( requestedWidth < 0 || requestedWidth > sizeLimit )
+        return badRequest( "track_width must be between 0 and 100 mm" );
+
+    int64_t x0 = 0;
+    int64_t y0 = 0;
+    int64_t areaWidth = 0;
+    int64_t areaHeight = 0;
 
     if( request.has_area() )
     {
-        area = BOX2I( UnpackVector2( request.area().position() ),
-                      UnpackVector2( request.area().size() ) );
+        x0 = request.area().position().x_nm();
+        y0 = request.area().position().y_nm();
+        areaWidth = request.area().size().x_nm();
+        areaHeight = request.area().size().y_nm();
 
-        if( area.GetWidth() <= 0 || area.GetHeight() <= 0 )
+        if( areaWidth <= 0 || areaHeight <= 0 )
             return badRequest( "the area must have a width and a height above zero" );
     }
     else
     {
-        area = board()->GetBoardEdgesBoundingBox();
+        const BOX2I edges = board()->GetBoardEdgesBoundingBox();
 
-        if( area.GetWidth() <= 0 || area.GetHeight() <= 0 )
+        x0 = edges.GetX();
+        y0 = edges.GetY();
+        areaWidth = edges.GetWidth();
+        areaHeight = edges.GetHeight();
+
+        if( areaWidth <= 0 || areaHeight <= 0 )
             return badRequest( "the board has no outline" );
     }
 
-    const int columns = static_cast<int>( area.GetWidth() / cell ) + 1;
-    const int rows = static_cast<int>( area.GetHeight() / cell ) + 1;
+    if( x0 < -coordLimit || x0 > coordLimit || y0 < -coordLimit || y0 > coordLimit
+        || areaWidth > 2 * coordLimit || areaHeight > 2 * coordLimit
+        || x0 + areaWidth > coordLimit || y0 + areaHeight > coordLimit )
+    {
+        return badRequest( "the area must lie within 1073 mm of the origin in x and y" );
+    }
 
-    if( static_cast<int64_t>( columns ) * rows > 4000000 )
+    const int64_t columns = areaWidth / cell + 1;
+    const int64_t rows = areaHeight / cell + 1;
+    const int64_t cells = columns * rows;
+
+    if( cells > 4000000 )
         return badRequest( "the grid would have more than four million cells; use a larger cell" );
+
+    std::vector<std::pair<board::types::BoardLayer, PCB_LAYER_ID>> layers;
+
+    for( int layerValue : request.layers() )
+    {
+        const auto   protoLayer = static_cast<board::types::BoardLayer>( layerValue );
+        PCB_LAYER_ID layer = FromProtoEnum<PCB_LAYER_ID, board::types::BoardLayer>( protoLayer );
+
+        if( !IsCopperLayer( layer ) || !board()->IsLayerEnabled( layer ) )
+            return badRequest( "every layer must be an enabled copper layer" );
+
+        for( const auto& [seenProto, seenLayer] : layers )
+        {
+            if( seenLayer == layer )
+                return badRequest( "a layer is named more than once" );
+        }
+
+        layers.emplace_back( protoLayer, layer );
+    }
+
+    const int64_t maps = static_cast<int64_t>( layers.size() ) + ( request.include_vias() ? 1 : 0 );
+
+    if( cells * maps > 16000000 )
+    {
+        return badRequest( "the layers together would need more than sixteen million cells; "
+                           "use a larger cell or fewer layers" );
+    }
 
     API_ROUTER_IFACE      iface( nullptr );
     PNS::ROUTER           router;
@@ -4074,13 +4130,54 @@ HANDLER_RESULT<RoutingClearanceMapResponse> API_HANDLER_PCB::handleGetRoutingCle
     router.SyncWorld();
     router.LoadSettings( &settings );
 
+    const VECTOR2I origin( static_cast<int>( x0 ), static_cast<int>( y0 ) );
+    const VECTOR2I centre( static_cast<int>( x0 + areaWidth / 2 ),
+                           static_cast<int>( y0 + areaHeight / 2 ) );
+
     PNS::SIZES_SETTINGS sizes( router.Sizes() );
-    iface.ImportSizes( sizes, nullptr, net, area.Centre() );
+    iface.ImportSizes( sizes, nullptr, net, centre );
 
-    int width = sizes.TrackWidth();
+    // ImportSizes reads a net's own width and via size only from a start item, and
+    // there is none here: without these queries a net of any class would be mapped
+    // with the sizes selected in the editor.
+    const BOARD_DESIGN_SETTINGS& bds = board()->GetDesignSettings();
+    PNS::RULE_RESOLVER*          resolver = iface.GetRuleResolver();
+    PNS::CONSTRAINT              constraint;
+    const int ruleLayer = iface.GetPNSLayerFromBoardLayer( layers.empty() ? F_Cu : layers.front().second );
 
-    if( request.has_track_width() && request.track_width().value_nm() > 0 )
-        width = static_cast<int>( request.track_width().value_nm() );
+    if( bds.UseNetClassTrack() )
+    {
+        PNS::SEGMENT dummyTrack;
+        dummyTrack.SetEnds( centre, centre );
+        dummyTrack.SetLayer( ruleLayer );
+        dummyTrack.SetNet( net );
+
+        if( resolver->QueryConstraint( PNS::CONSTRAINT_TYPE::CT_WIDTH, &dummyTrack, nullptr, ruleLayer,
+                                       &constraint ) )
+        {
+            sizes.SetTrackWidth( std::max( bds.m_TrackMinWidth, constraint.m_Value.PinnedOpt() ) );
+        }
+    }
+
+    if( bds.UseNetClassVia() )
+    {
+        PNS::VIA dummyVia;
+        dummyVia.SetNet( net );
+
+        if( resolver->QueryConstraint( PNS::CONSTRAINT_TYPE::CT_VIA_DIAMETER, &dummyVia, nullptr,
+                                       ruleLayer, &constraint ) )
+        {
+            sizes.SetViaDiameter( std::max( bds.m_ViasMinSize, constraint.m_Value.PinnedOpt() ) );
+        }
+
+        if( resolver->QueryConstraint( PNS::CONSTRAINT_TYPE::CT_VIA_HOLE, &dummyVia, nullptr, ruleLayer,
+                                       &constraint ) )
+        {
+            sizes.SetViaDrill( std::max( bds.m_MinThroughDrill, constraint.m_Value.PinnedOpt() ) );
+        }
+    }
+
+    const int width = requestedWidth > 0 ? static_cast<int>( requestedWidth ) : sizes.TrackWidth();
 
     PNS::COLLISION_SEARCH_OPTIONS options;
     options.m_limitCount = 1;
@@ -4088,64 +4185,62 @@ HANDLER_RESULT<RoutingClearanceMapResponse> API_HANDLER_PCB::handleGetRoutingCle
     if( request.ignore_tracks() )
         options.m_kindMask = PNS::ITEM::SOLID_T | PNS::ITEM::HOLE_T;
 
-    PNS::NODE*     world = router.GetWorld();
-    const VECTOR2I origin = area.GetOrigin();
+    PNS::NODE* world = router.GetWorld();
+
+    // Every sample lies inside the checked area, so it fits an int.
+    auto pointAt = [&]( int64_t aColumn, int64_t aRow )
+    {
+        return VECTOR2I( static_cast<int>( x0 + aColumn * cell ), static_cast<int>( y0 + aRow * cell ) );
+    };
 
     RoutingClearanceMapResponse response;
     PackVector2( *response.mutable_origin(), origin );
     response.mutable_cell()->set_value_nm( cell );
-    response.set_columns( columns );
-    response.set_rows( rows );
+    response.set_columns( static_cast<int>( columns ) );
+    response.set_rows( static_cast<int>( rows ) );
     response.mutable_track_width()->set_value_nm( width );
     response.mutable_via_diameter()->set_value_nm( sizes.ViaDiameter() );
     response.mutable_via_drill()->set_value_nm( sizes.ViaDrill() );
 
-    for( int layerValue : request.layers() )
+    for( const auto& [protoLayer, layer] : layers )
     {
-        PCB_LAYER_ID layer = FromProtoEnum<PCB_LAYER_ID, board::types::BoardLayer>(
-                static_cast<board::types::BoardLayer>( layerValue ) );
-
-        if( !IsCopperLayer( layer ) || !board()->IsLayerEnabled( layer ) )
-            return badRequest( "every layer must be an enabled copper layer" );
-
         const int   pnsLayer = iface.GetPNSLayerFromBoardLayer( layer );
-        std::string blocked( static_cast<size_t>( columns ) * rows, '\0' );
+        std::string blocked( static_cast<size_t>( cells ), '\0' );
 
-        for( int row = 0; row < rows; ++row )
+        for( int64_t row = 0; row < rows; ++row )
         {
-            for( int column = 0; column < columns; ++column )
+            for( int64_t column = 0; column < columns; ++column )
             {
-                VECTOR2I     point( origin.x + column * cell, origin.y + row * cell );
-                PNS::SEGMENT probe( SEG( point, point ), net );
+                const VECTOR2I point = pointAt( column, row );
+                PNS::SEGMENT   probe( SEG( point, point ), net );
 
                 probe.SetWidth( width );
                 probe.SetLayer( pnsLayer );
 
                 if( world->CheckColliding( &probe, options ) )
-                    blocked[static_cast<size_t>( row ) * columns + column] = 1;
+                    blocked[static_cast<size_t>( row * columns + column )] = 1;
             }
         }
 
         RoutingClearanceMapLayer* layerMap = response.add_layers();
-        layerMap->set_layer( static_cast<board::types::BoardLayer>( layerValue ) );
+        layerMap->set_layer( protoLayer );
         layerMap->set_blocked( std::move( blocked ) );
     }
 
     if( request.include_vias() )
     {
         PNS_LAYER_RANGE allLayers = iface.SetLayersFromPCBNew( F_Cu, B_Cu );
-        std::string     blocked( static_cast<size_t>( columns ) * rows, '\0' );
+        std::string     blocked( static_cast<size_t>( cells ), '\0' );
 
-        for( int row = 0; row < rows; ++row )
+        for( int64_t row = 0; row < rows; ++row )
         {
-            for( int column = 0; column < columns; ++column )
+            for( int64_t column = 0; column < columns; ++column )
             {
-                VECTOR2I point( origin.x + column * cell, origin.y + row * cell );
-                PNS::VIA probe( point, allLayers, sizes.ViaDiameter(), sizes.ViaDrill(), net,
-                                VIATYPE::THROUGH );
+                PNS::VIA probe( pointAt( column, row ), allLayers, sizes.ViaDiameter(),
+                                sizes.ViaDrill(), net, VIATYPE::THROUGH );
 
                 if( world->CheckColliding( &probe, options ) )
-                    blocked[static_cast<size_t>( row ) * columns + column] = 1;
+                    blocked[static_cast<size_t>( row * columns + column )] = 1;
             }
         }
 

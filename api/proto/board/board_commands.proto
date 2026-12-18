@@ -758,7 +758,9 @@ message GetRoutingClearanceMap
 
   // The part of the board to map.  The grid starts at its position, so a small area
   // with a fine cell tests exact points (a pad's centre, for example).  If
-  // unspecified, the bounding box of the board outline.
+  // unspecified, the bounding box of the board outline.  The area is not clipped
+  // to the board, and the map reports collisions only: a point outside the
+  // outline is blocked only where it is within clearance of the outline itself.
   optional kiapi.common.types.Box2 area = 8;
 }
 
